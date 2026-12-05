@@ -9,3 +9,7 @@ h2p-s ruby > rt {
   -webkit-user-select: none;
   user-select: none;
 }
+
+h2p-o {
+  display: none !important;
+}

@@ -6,8 +6,9 @@
   const TAG = 'H2P-S';
   const SKIP_TAGS = new Set([
     'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT', 'SELECT', 'OPTION',
-    'TITLE', 'CODE', 'PRE', 'SVG', 'MATH', 'RUBY', 'RT', 'RP', 'H2P-S',
+    'TITLE', 'CODE', 'PRE', 'SVG', 'MATH', 'RUBY', 'RT', 'RP', 'H2P-S', 'H2P-O',
   ]);
+  const ORIG_TAG = 'H2P-O'; // hidden holder of the page's own Text node
   // CJK Unified Ideographs, Extensions A-I, and Compatibility Ideographs.
   const CJK_CHAR = /[㐀-䶿一-鿿豈-﫿\u{20000}-\u{323AF}]/u;
   const CJK_TEST = new RegExp(CJK_CHAR.source, 'u');
@@ -19,18 +20,22 @@
   let mode = DEFAULT_MODE;
   let stopped = false;
   let generation = 0; // bumps on every mode change to cancel stale work
-  const originals = new WeakMap(); // wrapper element -> original text
   const cache = new Map(); // char -> pinyin string (only chars with a mapping)
   const missing = new Set(); // chars known to have no mapping
   let observer = null;
   let pending = new Set(); // roots to scan
-  let debounceTimer = null;
+  let throttleTimer = null;
+  let retryTimer = null;
+  let retryCount = 0;
+  const RETRY_DELAYS = [500, 2000];
   let working = false;
 
   function stop() {
     stopped = true;
     if (observer) observer.disconnect();
-    clearTimeout(debounceTimer);
+    clearTimeout(throttleTimer);
+    clearTimeout(retryTimer);
+    throttleTimer = retryTimer = null;
   }
 
   function safeSend(message) {
@@ -39,6 +44,8 @@
         chrome.runtime.sendMessage(message, (resp) => {
           if (chrome.runtime.lastError) {
             const m = String(chrome.runtime.lastError.message || '');
+            // Only a dead extension context ends the script; worker restarts,
+            // closed ports etc. are transient and retried by the caller.
             if (/context invalidated/i.test(m)) stop();
             resolve(null);
           } else {
@@ -46,7 +53,7 @@
           }
         });
       } catch (e) {
-        stop(); // "Extension context invalidated"
+        if (/context invalidated/i.test(String((e && e.message) || e))) stop();
         resolve(null);
       }
     });
@@ -56,18 +63,36 @@
     ? (fn) => window.requestIdleCallback(fn, { timeout: 500 })
     : (fn) => setTimeout(() => fn({ timeRemaining: () => 8 }), 1);
 
+  function isEditableAttr(el) {
+    const ce = el.getAttribute('contenteditable');
+    if (ce === null) return false;
+    const v = ce.toLowerCase();
+    return v !== 'false' && v !== 'inherit';
+  }
+
+  // Attribute checks only: reading isContentEditable forces style recalcs.
   function isSkippedElement(el) {
+    if (document.designMode === 'on') return true;
     for (let e = el; e; e = e.parentElement) {
       if (SKIP_TAGS.has(e.tagName.toUpperCase())) return true;
-      if (e.isContentEditable) return true;
-      const ce = e.getAttribute && e.getAttribute('contenteditable');
-      if (ce !== null && ce !== undefined && ce.toLowerCase() !== 'false') return true;
+      if (isEditableAttr(e)) return true;
     }
     return false;
   }
 
+  function originalNodeOf(wrapper) {
+    const o = wrapper.firstElementChild;
+    return o && o.tagName.toUpperCase() === ORIG_TAG ? o : null;
+  }
+
   function collectTextNodes(root) {
     const out = [];
+    if (root.nodeType === Node.ELEMENT_NODE && root.tagName.toUpperCase() === TAG) {
+      // A wrapper queued for re-rendering: its kept Text node is the work item.
+      const o = originalNodeOf(root);
+      if (o && o.firstChild && o.firstChild.nodeType === Node.TEXT_NODE) out.push(o.firstChild);
+      return out;
+    }
     const start = root.nodeType === Node.TEXT_NODE ? root.parentElement : root;
     if (!start || isSkippedElement(start.nodeType === 1 ? start : start.parentElement)) {
       return out;
@@ -80,8 +105,7 @@
       acceptNode(n) {
         if (n.nodeType === Node.ELEMENT_NODE) {
           if (SKIP_TAGS.has(n.tagName.toUpperCase())) return NodeFilter.FILTER_REJECT;
-          const ce = n.getAttribute('contenteditable');
-          if (ce !== null && ce.toLowerCase() !== 'false') return NodeFilter.FILTER_REJECT;
+          if (isEditableAttr(n)) return NodeFilter.FILTER_REJECT;
           return NodeFilter.FILTER_SKIP;
         }
         return CJK_TEST.test(n.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
@@ -146,24 +170,52 @@
     return frag;
   }
 
+  // <h2p-s><h2p-o>[page's Text node, hidden]</h2p-o> ...rendered ruby/spans...</h2p-s>
+  // The page's own Text node stays alive inside h2p-o so frameworks holding a
+  // reference keep working; the visible part is re-rendered from it.
   function annotateNode(node) {
     const parent = node.parentNode;
     if (!parent) return;
-    const text = node.nodeValue;
     const wrapper = document.createElement('h2p-s');
-    originals.set(wrapper, text);
-    wrapper.appendChild(buildFragment(text));
-    parent.replaceChild(wrapper, node);
+    const holder = document.createElement('h2p-o');
+    parent.insertBefore(wrapper, node);
+    holder.appendChild(node);
+    wrapper.appendChild(holder);
+    wrapper.appendChild(buildFragment(node.nodeValue));
+  }
+
+  function renderWrapper(wrapper) {
+    const holder = originalNodeOf(wrapper);
+    if (!holder || !holder.firstChild) return;
+    while (holder.nextSibling) wrapper.removeChild(holder.nextSibling);
+    wrapper.appendChild(buildFragment(holder.firstChild.nodeValue));
+  }
+
+  // Put the page's own Text node back in place of the wrapper. A cloned or
+  // re-serialized wrapper has no registry entry; its hidden child's text is
+  // the source of truth, so every h2p-s is restorable.
+  function unwrap(w) {
+    if (!w.parentNode) return;
+    const holder = originalNodeOf(w);
+    if (!holder) return;
+    let t = holder.firstChild;
+    if (!t || t.nodeType !== Node.TEXT_NODE || holder.childNodes.length !== 1) {
+      t = document.createTextNode(holder.textContent);
+    }
+    w.parentNode.replaceChild(t, w);
   }
 
   function restoreAll(root) {
     const scope = root || document;
     const wrappers = scope.querySelectorAll ? scope.querySelectorAll('h2p-s') : [];
-    for (const w of wrappers) {
-      const orig = originals.get(w);
-      if (orig === undefined || !w.parentNode) continue;
-      w.parentNode.replaceChild(document.createTextNode(orig), w);
+    for (const w of wrappers) unwrap(w);
+  }
+
+  function hasUnknownChar(text) {
+    for (const ch of text.matchAll(CJK_ANY)) {
+      if (!cache.has(ch[0]) && !missing.has(ch[0])) return true;
     }
+    return false;
   }
 
   function mutateQuietly(fn) {
@@ -178,21 +230,33 @@
 
   // Process queued roots in ~8 ms slices.
   async function processQueue(gen) {
-    if (working) return;
+    if (working || retryTimer) return;
     working = true;
     try {
-      while (pending.size && !stopped && gen === generation && mode !== 1) {
-        const roots = Array.from(pending);
+      while (pending.size && !stopped && gen === generation && mode !== 1 && !retryTimer) {
+        const roots = Array.from(pending).filter((r) => r.isConnected);
         pending = new Set();
         let nodes = [];
-        for (const r of roots) {
-          if (r.isConnected) nodes = nodes.concat(collectTextNodes(r));
-        }
+        for (const r of roots) nodes = nodes.concat(collectTextNodes(r));
         if (!nodes.length) continue;
         const chars = new Set();
         for (const n of nodes) for (const ch of n.nodeValue.matchAll(CJK_ANY)) chars.add(ch[0]);
         const ok = await ensureMappings(chars);
-        if (!ok || gen !== generation) continue;
+        if (gen !== generation || stopped) continue;
+        if (!ok) {
+          // Worker restarting / port closed / fetch failure: retry with backoff.
+          if (retryCount < RETRY_DELAYS.length) {
+            for (const r of roots) if (r.isConnected) pending.add(r);
+            retryTimer = setTimeout(() => {
+              retryTimer = null;
+              processQueue(generation);
+            }, RETRY_DELAYS[retryCount++]);
+          } else {
+            retryCount = 0; // give up on this batch
+          }
+          continue;
+        }
+        retryCount = 0;
         let i = 0;
         while (i < nodes.length && !stopped && gen === generation) {
           await new Promise((resolve) => idle(resolve));
@@ -201,9 +265,24 @@
           mutateQuietly(() => {
             while (i < nodes.length && performance.now() - t0 < 8) {
               const n = nodes[i++];
-              if (n.isConnected && CJK_TEST.test(n.nodeValue) && !isSkippedElement(n.parentElement)) {
-                annotateNode(n);
+              if (!n.isConnected || !CJK_TEST.test(n.nodeValue)) {
+                // Kept text that lost all CJK: hand the node back to the page.
+                if (n.isConnected && n.parentNode && n.parentNode.nodeName === ORIG_TAG) {
+                  unwrap(n.parentNode.parentNode);
+                }
+                continue;
               }
+              const holder = n.parentNode;
+              const inWrapper = holder && holder.nodeName === ORIG_TAG &&
+                holder.parentNode && holder.parentNode.nodeName === TAG;
+              if (!inWrapper && isSkippedElement(n.parentElement)) continue;
+              if (hasUnknownChar(n.nodeValue)) {
+                // Text changed after the lookup: needs another mapping pass.
+                pending.add(inWrapper ? holder.parentNode : n);
+                continue;
+              }
+              if (inWrapper) renderWrapper(holder.parentNode);
+              else annotateNode(n);
             }
           });
         }
@@ -211,7 +290,7 @@
     } finally {
       working = false;
     }
-    if (pending.size && !stopped && mode !== 1) processQueue(generation);
+    if (pending.size && !stopped && mode !== 1 && !retryTimer) processQueue(generation);
   }
 
   function schedule(root) {
@@ -224,12 +303,21 @@
     let any = false;
     for (const m of mutations) {
       if (m.type === 'characterData') {
-        const p = m.target.parentElement;
+        const t = m.target;
+        if (!t.isConnected) continue;
+        const p = t.parentElement;
+        if (p && p.tagName.toUpperCase() === ORIG_TAG && p.parentElement &&
+            p.parentElement.tagName.toUpperCase() === TAG) {
+          pending.add(p.parentElement); // page updated our kept Text node
+          any = true;
+          continue;
+        }
         if (p && p.closest && p.closest('h2p-s')) continue;
-        pending.add(m.target);
+        pending.add(t);
         any = true;
       } else {
         for (const n of m.addedNodes) {
+          if (!n.isConnected) continue;
           if (n.nodeType === Node.ELEMENT_NODE) {
             if (n.tagName.toUpperCase() === TAG) continue;
             if (n.closest && n.closest('h2p-s')) continue;
@@ -243,9 +331,12 @@
         }
       }
     }
-    if (!any) return;
-    clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => processQueue(generation), 250);
+    if (!any || throttleTimer) return;
+    // Throttle, not debounce: continuously mutating pages must still progress.
+    throttleTimer = setTimeout(() => {
+      throttleTimer = null;
+      processQueue(generation);
+    }, 250);
   }
 
   function applyMode(newMode) {
@@ -255,7 +346,10 @@
     mode = newMode;
     generation++;
     pending = new Set();
-    clearTimeout(debounceTimer);
+    clearTimeout(throttleTimer);
+    clearTimeout(retryTimer);
+    throttleTimer = retryTimer = null;
+    retryCount = 0;
     mutateQuietly(() => restoreAll(document));
     if (mode !== 1) {
       if (document.body) schedule(document.body);
