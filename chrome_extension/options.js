@@ -7,9 +7,21 @@ function showMode(mode) {
   for (const r of radios) r.checked = Number(r.value) === mode;
 }
 
+function normalizeMode(m) {
+  return m === 0 || m === 1 || m === 2 ? m : DEFAULT_MODE;
+}
+
 chrome.storage.sync.get('mode', (data) => {
-  const m = data.mode;
-  showMode(m === 0 || m === 1 || m === 2 ? m : DEFAULT_MODE);
+  if (chrome.runtime.lastError || !data) {
+    showMode(DEFAULT_MODE);
+    return;
+  }
+  showMode(normalizeMode(data.mode));
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'sync' || !changes.mode) return;
+  showMode(normalizeMode(changes.mode.newValue));
 });
 
 for (const r of radios) {

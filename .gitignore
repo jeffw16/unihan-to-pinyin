@@ -1,3 +1,4 @@
 .vscode/*
 Unihan_Readings.txt
 *.pem
+__pycache__/
