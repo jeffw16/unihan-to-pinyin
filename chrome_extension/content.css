@@ -1,0 +1,11 @@
+h2p-s {
+  display: inline;
+}
+
+h2p-s ruby > rt {
+  font-size: 0.5em;
+  font-weight: normal;
+  font-style: normal;
+  -webkit-user-select: none;
+  user-select: none;
+}
