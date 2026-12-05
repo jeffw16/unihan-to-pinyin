@@ -1,20 +1,24 @@
 {
-    "name": "Hanzi to Pinyin",
-    "version": "1.0",
-    "description": "Converts Chinese characters to pinyin.",
-    "manifest_version": 2,
-    "options_page": "options.html",
-    "permissions": ["storage"],
-    "content_scripts": [
-        {
-            "matches": [
-                "http://*/*",
-                "https://*/*"
-            ],
-            "js": [
-                "chrome_extension.js"
-            ],
-            "run_at": "document_end"
-        }
-    ]
+  "manifest_version": 3,
+  "name": "Hanzi to Pinyin",
+  "version": "2.0.0",
+  "description": "Shows pinyin above Chinese characters.",
+  "minimum_chrome_version": "116",
+  "permissions": ["storage"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Hanzi to Pinyin", "default_popup": "options.html" },
+  "options_ui": { "page": "options.html", "open_in_tab": false },
+  "content_scripts": [{
+    "matches": ["http://*/*", "https://*/*"],
+    "js": ["main-world.js"],
+    "run_at": "document_start",
+    "all_frames": true,
+    "world": "MAIN"
+  }, {
+    "matches": ["http://*/*", "https://*/*"],
+    "js": ["content.js"],
+    "css": ["content.css"],
+    "run_at": "document_idle",
+    "all_frames": true
+  }]
 }

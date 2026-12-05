@@ -1,0 +1,28 @@
+h2p-s {
+  display: inline;
+}
+
+/* The visible text is pseudo-content, so it adds nothing to textContent. */
+h2p-b {
+  display: inline;
+}
+
+h2p-b::before {
+  content: attr(data-c);
+}
+
+h2p-s ruby > rt {
+  font-size: 0.5em;
+  font-weight: normal;
+  font-style: normal;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+h2p-s ruby > rt::before {
+  content: attr(data-p);
+}
+
+h2p-o {
+  display: none !important;
+}
