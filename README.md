@@ -27,8 +27,15 @@ on that character. For example, 行 is always shown as xíng, never háng, and �
 "de dì" in the tooltip.
 
 The extension does not touch text in `<title>`, `<code>`, `<pre>`, form fields, editable regions,
-or existing `<ruby>` annotations. In Above characters mode, copying annotated text copies only the
-characters.
+or existing `<ruby>` annotations.
+
+The characters and pinyin are drawn with CSS, so the page's own text (`textContent`) is unchanged.
+Because drawn text cannot be selected by the browser, the extension handles copying itself: copying a
+selection that includes annotated text puts the original Chinese characters on the clipboard (in
+Pinyin only mode, the whole original text of each annotated piece the selection touches). Copied
+text is plain text. For the same reason, Ctrl+F does not match annotated characters while annotation
+is on (turn the extension off to search), and `innerText` of annotated elements does not include the
+drawn characters.
 
 ## Running the generation script
 The generation script is `generate_mappings.py` and runs on Python 3.7 or later. It generates both

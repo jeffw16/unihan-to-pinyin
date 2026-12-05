@@ -10,6 +10,12 @@
   "options_ui": { "page": "options.html", "open_in_tab": false },
   "content_scripts": [{
     "matches": ["http://*/*", "https://*/*"],
+    "js": ["main-world.js"],
+    "run_at": "document_start",
+    "all_frames": true,
+    "world": "MAIN"
+  }, {
+    "matches": ["http://*/*", "https://*/*"],
     "js": ["content.js"],
     "css": ["content.css"],
     "run_at": "document_idle",
