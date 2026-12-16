@@ -5,7 +5,8 @@
 // These patches make the kept node look like it still sits where the page put
 // it:
 //   * removeChild / insertBefore / replaceChild given a kept node (or any node
-//     in the holder) act on its wrapper.
+//     in the holder) act on its wrapper; so do the node's own before / after /
+//     replaceWith / remove.
 //   * parentNode / parentElement of a kept node return the wrapper's parent;
 //     nextSibling / previousSibling continue past the wrapper.
 //   * nextSibling / previousSibling / firstChild / lastChild that would return
@@ -13,6 +14,9 @@
 //   * Selection.prototype.toString returns the original characters when the
 //     selection touches annotated text (they are CSS pseudo-content, which the
 //     browser cannot select).
+// Until content.js annotates something in this document (it then fires the
+// 'h2p-armed' event) every patch is a plain pass-through to the native member.
+// Patched functions report "[native code]" from Function.prototype.toString.
 // Not patched (too invasive): childNodes, children, querySelector* and the
 // like still show the h2p-s wrapper; a framework that indexes into
 // parent.childNodes by position sees the wrapper in place of its Text node.
@@ -24,6 +28,14 @@
   const apply = Reflect.apply;
   const NOARGS = Object.freeze([]);
   const own = Object.getOwnPropertyDescriptor;
+
+  // Set by content.js (via an event, which crosses the world boundary
+  // synchronously) just before it creates the first wrapper. A live
+  // getElementsByTagName() collection would also tell, but any element insertion
+  // invalidates it and the next read walks the whole document, which is far
+  // too slow for getters that page code calls in loops.
+  let armed = false;
+  window.addEventListener('h2p-armed', () => { armed = true; }, true);
 
   const nativeRemove = NP.removeChild;
   const nativeInsert = NP.insertBefore;
@@ -39,7 +51,18 @@
   const nLocalName = own(Element.prototype, 'localName').get;
 
   // All of these use native getters only (no recursion through the patches).
-  const isTag = (n, ln) =>
+  // The localName getter throws for anything but an Element; that only
+  // happens for a Document or fragment parent, which is rare.
+  const isTag = (n, ln) => {
+    if (n === null) return false;
+    try {
+      return apply(nLocalName, n, NOARGS) === ln;
+    } catch (e) {
+      return false;
+    }
+  };
+  // For siblings, which are often Text nodes, an integer check first is cheaper than a throw.
+  const isTagSibling = (n, ln) =>
     n !== null && apply(nNodeType, n, NOARGS) === 1 && apply(nLocalName, n, NOARGS) === ln;
   const parentOf = (n) => apply(nParentNode, n, NOARGS);
   const nextOf = (n) => apply(nNext, n, NOARGS);
@@ -55,7 +78,7 @@
   // the page gave us. `last` picks the last holder child (previousSibling,
   // lastChild) instead of the first.
   function unwrapped(x, last) {
-    if (!isTag(x, 'h2p-s')) return x;
+    if (!isTagSibling(x, 'h2p-s')) return x;
     const h = apply(nFirst, x, NOARGS);
     if (!isTag(h, 'h2p-o')) return x;
     const k = apply(last ? nLast : nFirst, h, NOARGS);
@@ -69,6 +92,19 @@
       const h = parentOf(child);
       const w = wrapperOfHolder(h);
       if (w !== null && parentOf(w) === self) return [w, h];
+    } catch (e) {
+      // not a node; let the native method report it
+    }
+    return null;
+  }
+
+  // The same for a kept node itself: [wrapper, holder], when the wrapper sits
+  // in a parent.
+  function wrapperOfKept(k) {
+    try {
+      const h = parentOf(k);
+      const w = wrapperOfHolder(h);
+      if (w !== null && parentOf(w) !== null) return [w, h];
     } catch (e) {
       // not a node; let the native method report it
     }
@@ -95,7 +131,7 @@
 
   const patches = {
     removeChild(child) {
-      const m = arguments.length >= 1 ? wrapperFor(this, child) : null;
+      const m = armed && arguments.length >= 1 ? wrapperFor(this, child) : null;
       if (!m) return apply(nativeRemove, this, arguments);
       evacuate(m[0], m[1], child);
       apply(nativeRemove, this, [m[0]]); // detach the wrapper
@@ -103,13 +139,13 @@
       return child;
     },
     insertBefore(node, child) {
-      const m = arguments.length >= 2 ? wrapperFor(this, child) : null;
+      const m = armed && arguments.length >= 2 ? wrapperFor(this, child) : null;
       if (!m) return apply(nativeInsert, this, arguments);
       evacuate(m[0], m[1], child);
       return apply(nativeInsert, this, [node, m[0]]);
     },
     replaceChild(node, child) {
-      const m = arguments.length >= 2 ? wrapperFor(this, child) : null;
+      const m = armed && arguments.length >= 2 ? wrapperFor(this, child) : null;
       if (!m) return apply(nativeReplace, this, arguments);
       evacuate(m[0], m[1], child);
       apply(nativeReplace, this, [node, m[0]]);
@@ -119,81 +155,175 @@
     },
   };
 
-  for (const name of Object.keys(patches)) {
-    Object.defineProperty(NP, name, {
-      value: patches[name],
-      writable: true,
-      configurable: true,
-      enumerable: false,
+  // ChildNode methods of a kept Text node (Svelte, for one, uses anchor.before(x)).
+  // The wrapper is an Element, so Element's natives do the work on it; the
+  // arguments (nodes and strings, any number) are passed through untouched.
+  const CDP = CharacterData.prototype;
+  const EP = Element.prototype;
+  const nCd = (name) => own(CDP, name).value;
+  const nEl = (name) => own(EP, name).value;
+  const nCdBefore = nCd('before');
+  const nCdAfter = nCd('after');
+  const nCdReplaceWith = nCd('replaceWith');
+  const nCdRemove = nCd('remove');
+  const nElBefore = nEl('before');
+  const nElAfter = nEl('after');
+  const nElReplaceWith = nEl('replaceWith');
+  const nElRemove = nEl('remove');
+  const childNodeMethods = {
+    before() {
+      const m = armed ? wrapperOfKept(this) : null;
+      if (!m) return apply(nCdBefore, this, arguments);
+      evacuate(m[0], m[1], this);
+      return apply(nElBefore, m[0], arguments);
+    },
+    after() {
+      const m = armed ? wrapperOfKept(this) : null;
+      if (!m) return apply(nCdAfter, this, arguments);
+      evacuate(m[0], m[1], this);
+      return apply(nElAfter, m[0], arguments);
+    },
+    replaceWith() {
+      const m = armed ? wrapperOfKept(this) : null;
+      if (!m) return apply(nCdReplaceWith, this, arguments);
+      evacuate(m[0], m[1], this);
+      apply(nElReplaceWith, m[0], arguments);
+      // Unless the page put the node itself back, it ends up detached.
+      if (parentOf(this) === m[1]) apply(nativeRemove, m[1], [this]);
+    },
+    remove() {
+      const m = armed ? wrapperOfKept(this) : null;
+      if (!m) return apply(nCdRemove, this, arguments);
+      evacuate(m[0], m[1], this);
+      apply(nElRemove, m[0], NOARGS); // detach the wrapper
+      apply(nativeRemove, m[1], [this]); // and the node from it
+    },
+  };
+
+  // Everything we replace is made to look native: same property attributes as
+  // the native member, and "[native code]" source text (see below).
+  const disguised = [];
+  const define = (target, name, fn) => {
+    const d = own(target, name);
+    Object.defineProperty(target, name, {
+      value: fn,
+      writable: d.writable,
+      configurable: d.configurable,
+      enumerable: d.enumerable,
     });
-  }
+    disguised.push(fn);
+  };
+  for (const name of Object.keys(patches)) define(NP, name, patches[name]);
+  for (const name of Object.keys(childNodeMethods)) define(CDP, name, childNodeMethods[name]);
 
   // Getters. Shapes (configurable/enumerable, no setter) are copied from the
-  // native descriptors.
+  // native descriptors. While nothing is annotated (`armed` is false) each one
+  // is a single native read; afterwards the parent is read once, and only an
+  // Element parent is asked for its name.
   const getters = {
     get parentNode() {
       const p = apply(nParentNode, this, NOARGS);
-      if (p === null) return p;
+      if (!armed || p === null) return p;
       const w = wrapperOfHolder(p);
       return w === null ? p : parentOf(w);
     },
     get parentElement() {
       const p = apply(nParentElement, this, NOARGS);
-      if (p === null) return p;
+      if (!armed || p === null) return p;
       const w = wrapperOfHolder(p);
       return w === null ? p : apply(nParentElement, w, NOARGS);
     },
     get nextSibling() {
       const n = apply(nNext, this, NOARGS);
+      if (!armed) return n;
       if (n !== null) return unwrapped(n, false);
       const w = wrapperOfHolder(apply(nParentNode, this, NOARGS));
       return w === null ? null : unwrapped(nextOf(w), false);
     },
     get previousSibling() {
       const n = apply(nPrev, this, NOARGS);
+      if (!armed) return n;
       if (n !== null) return unwrapped(n, true);
       const w = wrapperOfHolder(apply(nParentNode, this, NOARGS));
       return w === null ? null : unwrapped(apply(nPrev, w, NOARGS), true);
     },
     get firstChild() {
-      return unwrapped(apply(nFirst, this, NOARGS), false);
+      const c = apply(nFirst, this, NOARGS);
+      return armed ? unwrapped(c, false) : c;
     },
     get lastChild() {
-      return unwrapped(apply(nLast, this, NOARGS), true);
+      const c = apply(nLast, this, NOARGS);
+      return armed ? unwrapped(c, true) : c;
     },
   };
   for (const name of Object.keys(getters)) {
     const d = own(NP, name);
     if (!d || !d.get) continue;
+    const fn = own(getters, name).get;
     Object.defineProperty(NP, name, {
-      get: own(getters, name).get,
+      get: fn,
       set: d.set,
       configurable: d.configurable,
       enumerable: d.enumerable,
     });
+    disguised.push(fn);
   }
 
   // BEGIN SHARED: selection text. Keep byte-identical in content.js and main-world.js.
   // Rebuilds the plain text of a Range over the live DOM, with the original
-  // characters of annotated (h2p-s) text. Only uses unpatched DOM members.
-  const { touchesWrapper, selectionText } = (() => {
-    const BLOCK = new Set([
-      'p', 'div', 'li', 'ul', 'ol', 'tr', 'table', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-      'blockquote', 'section', 'article', 'header', 'footer', 'nav', 'aside', 'pre',
-      'dl', 'dt', 'dd', 'figure', 'figcaption', 'hr', 'main', 'form', 'fieldset',
-      'caption', 'details', 'summary', 'address',
+  // characters of annotated (h2p-s) text. `parentOf(node)` and `nextOf(node)`
+  // must be the native (unpatched) parentNode / nextSibling accessors of the
+  // calling world: main-world.js patches the page-visible ones. Everything else
+  // used here (childNodes, closest, querySelector*, nextElementSibling,
+  // Range, TreeWalker, getComputedStyle) is not patched.
+  const makeSelectionText = (parentOf, nextOf) => {
+    // Computed display values that start a new line (block-level boxes).
+    const BLOCK_DISPLAY = new Set([
+      'block', 'flex', 'grid', 'list-item', 'table', 'table-row', 'table-caption',
+      'table-row-group', 'table-header-group', 'table-footer-group', 'flow-root', '-webkit-box',
     ]);
     const OMIT = new Set(['script', 'style', 'noscript', 'template', 'head', 'title', 'h2p-o']);
     const COLLAPSE = /[ \t\n\r\f]+/g;
 
+    // The child of `node` that is, or contains, `x` (null if x is not inside node).
+    const childOf = (node, x) => {
+      for (let p = parentOf(x); p !== null; x = p, p = parentOf(x)) {
+        if (p === node) return x;
+      }
+      return null;
+    };
+    const elementParent = (n) => {
+      const p = parentOf(n);
+      return p !== null && p.nodeType === 1 ? p : null;
+    };
+    const inWrapper = (n) => {
+      while (n !== null && n.nodeType !== 1) n = parentOf(n);
+      return n !== null && n.closest('h2p-s') !== null;
+    };
+
+    // Does the range intersect an h2p-s element? Cost depends on the size of
+    // the range only: the boundary containers are checked with closest(), then
+    // the elements from the start boundary to the end boundary are walked.
     function touchesWrapper(r) {
-      let root = r.commonAncestorContainer;
-      if (root.nodeType === 9) root = root.documentElement;
-      else if (root.nodeType !== 1) root = root.parentElement;
-      if (!root) return false;
-      if (root.closest('h2p-s')) return true;
-      for (const w of root.querySelectorAll('h2p-s')) {
-        if (r.intersectsNode(w)) return true;
+      const sc = r.startContainer;
+      const ec = r.endContainer;
+      if (inWrapper(sc) || inWrapper(ec)) return true;
+      const root = r.commonAncestorContainer;
+      if (root.nodeType !== 1 && root.nodeType !== 9 && root.nodeType !== 11) return false;
+      const w = document.createTreeWalker(root, 1); // elements only
+      let n = null;
+      const child = sc.childNodes[r.startOffset];
+      if (child !== undefined) {
+        w.currentNode = child;
+        n = child.nodeType === 1 ? child : w.nextNode();
+      } else {
+        // Nothing after the start boundary inside sc: continue after sc.
+        w.currentNode = sc;
+        while ((n = w.nextSibling()) === null && w.parentNode() !== null);
+      }
+      for (; n !== null; n = w.nextNode()) {
+        if (r.comparePoint(n, 0) > 0) return false; // starts after the range ends
+        if (n.localName === 'h2p-s') return true;
       }
       return false;
     }
@@ -201,8 +331,9 @@
     function selectionText(r) {
       const parts = [];
       let lineStart = true; // nothing yet, or just after a newline or tab
-      let lastNl = true;
       let lastSp = false; // last char is a collapsible space
+      let run = 0; // number of newlines at the end of the output
+      let pending = 0; // newlines owed by block boundaries since the last text
       const wsCache = new Map();
       const wsOf = (el) => {
         if (!el) return 'normal';
@@ -212,19 +343,28 @@
       };
       const emit = (s, collapsible) => {
         if (!s) return;
+        if (pending > 0) {
+          // Leading block breaks are dropped; others top up the newlines
+          // already there (a <br> before </p> counts).
+          if (parts.length && pending > run) parts.push('\n'.repeat(pending - run));
+          pending = 0;
+        }
         parts.push(s);
+        let k = s.length;
+        while (k > 0 && s.charCodeAt(k - 1) === 10) k--;
+        run = k === 0 ? run + s.length : s.length - k;
         const c = s.charAt(s.length - 1);
-        lastNl = c === '\n';
-        lineStart = lastNl || c === '\t';
+        lineStart = c === '\n' || c === '\t';
         lastSp = collapsible && c === ' ';
       };
       const trimSp = () => {
         if (!lastSp) return;
         const p = parts.length - 1;
         parts[p] = parts[p].slice(0, -1);
-        lastSp = lineStart = lastNl = false;
+        lastSp = lineStart = false;
       };
-      const nl = () => { trimSp(); if (!lastNl) emit('\n', false); };
+      // A block boundary wants `n` line breaks; adjacent ones merge to the maximum.
+      const brk = (n) => { trimSp(); if (n > pending) pending = n; lineStart = true; };
       // One normalization for all text, wrapper text included. Only HTML
       // whitespace collapses (not U+3000), and only where white-space allows.
       const add = (str, ws) => {
@@ -245,12 +385,14 @@
       };
       // The selected part of a wrapper: the characters of the selected bases
       // (not the pinyin); without any <rt> (Pinyin only mode, or no mapped
-      // character) the whole original text.
-      const wrapperText = (w, ctx) => {
+      // character) the whole original text. Only a wrapper that holds a range
+      // boundary (`partial`) needs its bases tested one by one.
+      const wrapperText = (w, ctx, partial) => {
         let t = '';
         if (w.querySelector('rt')) {
-          for (const b of w.querySelectorAll('h2p-b')) {
-            if (r.intersectsNode(b)) t += b.getAttribute('data-c');
+          const bases = w.querySelectorAll('h2p-b');
+          for (let i = 0; i < bases.length; i++) {
+            if (!partial || r.intersectsNode(bases[i])) t += bases[i].getAttribute('data-c');
           }
         } else {
           const o = w.firstElementChild;
@@ -258,38 +400,61 @@
         }
         add(t, wsOf(ctx));
       };
-      const hasBox = (el) => el.getClientRects().length > 0 || getComputedStyle(el).display === 'contents';
       const isCell = (el) => !!el && (el.localName === 'td' || el.localName === 'th');
-      const walk = (node, ctx) => {
+      // Visit the children of `node` that the range intersects. The first and
+      // last of them follow from the boundary containers (`hasStart`/`hasEnd`:
+      // node is or contains the start/end container); every child between
+      // them lies fully inside the range, so none needs intersectsNode().
+      const walk = (node, ctx, hasStart, hasEnd) => {
         const kids = node.childNodes;
-        for (let i = 0; i < kids.length; i++) {
-          const c = kids[i];
-          if (!r.intersectsNode(c)) continue;
-          if (c.nodeType === 3) { add(textOf(c), wsOf(ctx)); continue; }
-          if (c.nodeType !== 1) continue;
-          const ln = c.localName;
-          if (ln === 'h2p-s') { wrapperText(c, ctx); continue; }
-          if (OMIT.has(ln)) continue;
-          if (ln === 'br') { trimSp(); emit('\n', false); continue; }
-          if (!hasBox(c)) continue; // e.g. display:none anti-scrape text
-          const block = BLOCK.has(ln);
-          if (block) nl();
-          walk(c, c);
-          if (block) nl();
-          if (isCell(c)) {
-            const nx = c.nextElementSibling;
-            if (isCell(nx) && r.intersectsNode(nx)) { trimSp(); emit('\t', false); }
+        let sk = null; // the child that is or contains the start container
+        let ek = null;
+        let first = null;
+        let last = null;
+        if (hasStart && node === sc) first = kids[so] || null;
+        else if (hasStart && (sk = childOf(node, sc)) !== null) first = sk;
+        else first = kids[0] || null;
+        if (hasEnd && node === ec) last = eo > 0 ? kids[eo - 1] || null : null;
+        else if (hasEnd && (ek = childOf(node, ec)) !== null) last = ek;
+        else last = kids[kids.length - 1] || null;
+        if (first === null || last === null) return;
+        if (hasStart && hasEnd && node === sc && node === ec && so >= eo) return;
+        for (let c = first; c !== null; c = nextOf(c)) {
+          const isLast = c === last;
+          const edge = c === sk || c === ek; // holds a range boundary
+          if (c.nodeType === 3) {
+            add(textOf(c), wsOf(ctx));
+          } else if (c.nodeType === 1) {
+            visit(c, ctx, c === sk, c === ek, edge);
           }
+          if (isLast) break;
+        }
+      };
+      const visit = (c, ctx, hasStart, hasEnd, edge) => {
+        const ln = c.localName;
+        if (ln === 'h2p-s') { wrapperText(c, ctx, edge); return; }
+        if (OMIT.has(ln)) return;
+        if (ln === 'br') { trimSp(); emit('\n', false); return; }
+        // Text with no box (display:none anti-scrape text) is not selected.
+        const d = getComputedStyle(c).display;
+        if (d === 'none' || (d !== 'contents' && c.getClientRects().length === 0)) return;
+        const block = BLOCK_DISPLAY.has(d);
+        if (block) brk(1);
+        walk(c, c, hasStart, hasEnd);
+        if (block) brk(ln === 'p' ? 2 : 1);
+        if (isCell(c)) {
+          const nx = c.nextElementSibling;
+          if (isCell(nx) && r.intersectsNode(nx)) { trimSp(); emit('\t', false); }
         }
       };
       let root = r.commonAncestorContainer;
       if (root.nodeType === 9) root = root.documentElement;
       if (root.nodeType !== 1) {
-        add(textOf(root), wsOf(root.parentElement));
+        add(textOf(root), wsOf(elementParent(root)));
       } else {
         const w = root.closest('h2p-s');
-        if (w) wrapperText(w, w.parentElement);
-        else walk(root, root);
+        if (w) wrapperText(w, elementParent(w), true);
+        else walk(root, root, true, true);
       }
       trimSp();
       const out = parts.join('');
@@ -297,8 +462,9 @@
     }
 
     return { touchesWrapper, selectionText };
-  })();
+  };
   // END SHARED
+  const { touchesWrapper, selectionText } = makeSelectionText(parentOf, nextOf);
 
   // Selection.toString(): pages that build their own clipboard text from
   // getSelection().toString() (for example to append a credit line) would lose
@@ -309,7 +475,7 @@
   const selToString = {
     toString() {
       try {
-        if (this.rangeCount > 0 && !this.isCollapsed && document.querySelector('h2p-s')) {
+        if (armed && this.rangeCount > 0 && !this.isCollapsed) {
           const ae = document.activeElement;
           const tag = ae && apply(nLocalName, ae, NOARGS);
           if (tag !== 'input' && tag !== 'textarea') {
@@ -323,10 +489,24 @@
       return apply(nativeSelToString, this, arguments);
     },
   }.toString;
-  Object.defineProperty(SP, 'toString', {
-    value: selToString,
-    writable: selDesc.writable,
-    configurable: selDesc.configurable,
-    enumerable: selDesc.enumerable,
-  });
+  define(SP, 'toString', selToString);
+
+  // Function.prototype.toString must not give the patches away. Patched
+  // functions answer with the text a native function has; the replacement
+  // itself is listed too. Everything else goes to the original.
+  const FP = Function.prototype;
+  const nativeFnToString = FP.toString;
+  const fakeSource = new WeakMap();
+  const mapGet = WeakMap.prototype.get;
+  const fnToString = {
+    toString() {
+      const s = apply(mapGet, fakeSource, [this]);
+      return s === undefined ? apply(nativeFnToString, this, arguments) : s;
+    },
+  }.toString;
+  disguised.push(fnToString);
+  for (const fn of disguised) {
+    WeakMap.prototype.set.call(fakeSource, fn, 'function ' + fn.name + '() { [native code] }');
+  }
+  define(FP, 'toString', fnToString);
 })();

@@ -283,9 +283,19 @@
   // <h2p-s><h2p-o>[page's Text node, hidden]</h2p-o> ...rendered ruby/spans...</h2p-s>
   // The page's own Text node stays alive inside h2p-o so frameworks holding a
   // reference keep working; the visible part is re-rendered from it.
+  // main-world.js keeps its patches inert until told that this document has
+  // wrappers. A DOM event reaches the other world synchronously.
+  let armed = false;
+  function arm() {
+    if (armed) return;
+    armed = true;
+    try { window.dispatchEvent(new Event('h2p-armed')); } catch (e) { /* patches stay inert */ }
+  }
+
   function annotateNode(node) {
     const parent = node.parentNode;
     if (!parent) return;
+    arm();
     const wrapper = document.createElement('h2p-s');
     const holder = document.createElement('h2p-o');
     parent.insertBefore(wrapper, node);
@@ -570,25 +580,59 @@
   // so a page that builds its own clipboard text gets the same result.
   // BEGIN SHARED: selection text. Keep byte-identical in content.js and main-world.js.
   // Rebuilds the plain text of a Range over the live DOM, with the original
-  // characters of annotated (h2p-s) text. Only uses unpatched DOM members.
-  const { touchesWrapper, selectionText } = (() => {
-    const BLOCK = new Set([
-      'p', 'div', 'li', 'ul', 'ol', 'tr', 'table', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-      'blockquote', 'section', 'article', 'header', 'footer', 'nav', 'aside', 'pre',
-      'dl', 'dt', 'dd', 'figure', 'figcaption', 'hr', 'main', 'form', 'fieldset',
-      'caption', 'details', 'summary', 'address',
+  // characters of annotated (h2p-s) text. `parentOf(node)` and `nextOf(node)`
+  // must be the native (unpatched) parentNode / nextSibling accessors of the
+  // calling world: main-world.js patches the page-visible ones. Everything else
+  // used here (childNodes, closest, querySelector*, nextElementSibling,
+  // Range, TreeWalker, getComputedStyle) is not patched.
+  const makeSelectionText = (parentOf, nextOf) => {
+    // Computed display values that start a new line (block-level boxes).
+    const BLOCK_DISPLAY = new Set([
+      'block', 'flex', 'grid', 'list-item', 'table', 'table-row', 'table-caption',
+      'table-row-group', 'table-header-group', 'table-footer-group', 'flow-root', '-webkit-box',
     ]);
     const OMIT = new Set(['script', 'style', 'noscript', 'template', 'head', 'title', 'h2p-o']);
     const COLLAPSE = /[ \t\n\r\f]+/g;
 
+    // The child of `node` that is, or contains, `x` (null if x is not inside node).
+    const childOf = (node, x) => {
+      for (let p = parentOf(x); p !== null; x = p, p = parentOf(x)) {
+        if (p === node) return x;
+      }
+      return null;
+    };
+    const elementParent = (n) => {
+      const p = parentOf(n);
+      return p !== null && p.nodeType === 1 ? p : null;
+    };
+    const inWrapper = (n) => {
+      while (n !== null && n.nodeType !== 1) n = parentOf(n);
+      return n !== null && n.closest('h2p-s') !== null;
+    };
+
+    // Does the range intersect an h2p-s element? Cost depends on the size of
+    // the range only: the boundary containers are checked with closest(), then
+    // the elements from the start boundary to the end boundary are walked.
     function touchesWrapper(r) {
-      let root = r.commonAncestorContainer;
-      if (root.nodeType === 9) root = root.documentElement;
-      else if (root.nodeType !== 1) root = root.parentElement;
-      if (!root) return false;
-      if (root.closest('h2p-s')) return true;
-      for (const w of root.querySelectorAll('h2p-s')) {
-        if (r.intersectsNode(w)) return true;
+      const sc = r.startContainer;
+      const ec = r.endContainer;
+      if (inWrapper(sc) || inWrapper(ec)) return true;
+      const root = r.commonAncestorContainer;
+      if (root.nodeType !== 1 && root.nodeType !== 9 && root.nodeType !== 11) return false;
+      const w = document.createTreeWalker(root, 1); // elements only
+      let n = null;
+      const child = sc.childNodes[r.startOffset];
+      if (child !== undefined) {
+        w.currentNode = child;
+        n = child.nodeType === 1 ? child : w.nextNode();
+      } else {
+        // Nothing after the start boundary inside sc: continue after sc.
+        w.currentNode = sc;
+        while ((n = w.nextSibling()) === null && w.parentNode() !== null);
+      }
+      for (; n !== null; n = w.nextNode()) {
+        if (r.comparePoint(n, 0) > 0) return false; // starts after the range ends
+        if (n.localName === 'h2p-s') return true;
       }
       return false;
     }
@@ -596,8 +640,9 @@
     function selectionText(r) {
       const parts = [];
       let lineStart = true; // nothing yet, or just after a newline or tab
-      let lastNl = true;
       let lastSp = false; // last char is a collapsible space
+      let run = 0; // number of newlines at the end of the output
+      let pending = 0; // newlines owed by block boundaries since the last text
       const wsCache = new Map();
       const wsOf = (el) => {
         if (!el) return 'normal';
@@ -607,19 +652,28 @@
       };
       const emit = (s, collapsible) => {
         if (!s) return;
+        if (pending > 0) {
+          // Leading block breaks are dropped; others top up the newlines
+          // already there (a <br> before </p> counts).
+          if (parts.length && pending > run) parts.push('\n'.repeat(pending - run));
+          pending = 0;
+        }
         parts.push(s);
+        let k = s.length;
+        while (k > 0 && s.charCodeAt(k - 1) === 10) k--;
+        run = k === 0 ? run + s.length : s.length - k;
         const c = s.charAt(s.length - 1);
-        lastNl = c === '\n';
-        lineStart = lastNl || c === '\t';
+        lineStart = c === '\n' || c === '\t';
         lastSp = collapsible && c === ' ';
       };
       const trimSp = () => {
         if (!lastSp) return;
         const p = parts.length - 1;
         parts[p] = parts[p].slice(0, -1);
-        lastSp = lineStart = lastNl = false;
+        lastSp = lineStart = false;
       };
-      const nl = () => { trimSp(); if (!lastNl) emit('\n', false); };
+      // A block boundary wants `n` line breaks; adjacent ones merge to the maximum.
+      const brk = (n) => { trimSp(); if (n > pending) pending = n; lineStart = true; };
       // One normalization for all text, wrapper text included. Only HTML
       // whitespace collapses (not U+3000), and only where white-space allows.
       const add = (str, ws) => {
@@ -640,12 +694,14 @@
       };
       // The selected part of a wrapper: the characters of the selected bases
       // (not the pinyin); without any <rt> (Pinyin only mode, or no mapped
-      // character) the whole original text.
-      const wrapperText = (w, ctx) => {
+      // character) the whole original text. Only a wrapper that holds a range
+      // boundary (`partial`) needs its bases tested one by one.
+      const wrapperText = (w, ctx, partial) => {
         let t = '';
         if (w.querySelector('rt')) {
-          for (const b of w.querySelectorAll('h2p-b')) {
-            if (r.intersectsNode(b)) t += b.getAttribute('data-c');
+          const bases = w.querySelectorAll('h2p-b');
+          for (let i = 0; i < bases.length; i++) {
+            if (!partial || r.intersectsNode(bases[i])) t += bases[i].getAttribute('data-c');
           }
         } else {
           const o = w.firstElementChild;
@@ -653,38 +709,61 @@
         }
         add(t, wsOf(ctx));
       };
-      const hasBox = (el) => el.getClientRects().length > 0 || getComputedStyle(el).display === 'contents';
       const isCell = (el) => !!el && (el.localName === 'td' || el.localName === 'th');
-      const walk = (node, ctx) => {
+      // Visit the children of `node` that the range intersects. The first and
+      // last of them follow from the boundary containers (`hasStart`/`hasEnd`:
+      // node is or contains the start/end container); every child between
+      // them lies fully inside the range, so none needs intersectsNode().
+      const walk = (node, ctx, hasStart, hasEnd) => {
         const kids = node.childNodes;
-        for (let i = 0; i < kids.length; i++) {
-          const c = kids[i];
-          if (!r.intersectsNode(c)) continue;
-          if (c.nodeType === 3) { add(textOf(c), wsOf(ctx)); continue; }
-          if (c.nodeType !== 1) continue;
-          const ln = c.localName;
-          if (ln === 'h2p-s') { wrapperText(c, ctx); continue; }
-          if (OMIT.has(ln)) continue;
-          if (ln === 'br') { trimSp(); emit('\n', false); continue; }
-          if (!hasBox(c)) continue; // e.g. display:none anti-scrape text
-          const block = BLOCK.has(ln);
-          if (block) nl();
-          walk(c, c);
-          if (block) nl();
-          if (isCell(c)) {
-            const nx = c.nextElementSibling;
-            if (isCell(nx) && r.intersectsNode(nx)) { trimSp(); emit('\t', false); }
+        let sk = null; // the child that is or contains the start container
+        let ek = null;
+        let first = null;
+        let last = null;
+        if (hasStart && node === sc) first = kids[so] || null;
+        else if (hasStart && (sk = childOf(node, sc)) !== null) first = sk;
+        else first = kids[0] || null;
+        if (hasEnd && node === ec) last = eo > 0 ? kids[eo - 1] || null : null;
+        else if (hasEnd && (ek = childOf(node, ec)) !== null) last = ek;
+        else last = kids[kids.length - 1] || null;
+        if (first === null || last === null) return;
+        if (hasStart && hasEnd && node === sc && node === ec && so >= eo) return;
+        for (let c = first; c !== null; c = nextOf(c)) {
+          const isLast = c === last;
+          const edge = c === sk || c === ek; // holds a range boundary
+          if (c.nodeType === 3) {
+            add(textOf(c), wsOf(ctx));
+          } else if (c.nodeType === 1) {
+            visit(c, ctx, c === sk, c === ek, edge);
           }
+          if (isLast) break;
+        }
+      };
+      const visit = (c, ctx, hasStart, hasEnd, edge) => {
+        const ln = c.localName;
+        if (ln === 'h2p-s') { wrapperText(c, ctx, edge); return; }
+        if (OMIT.has(ln)) return;
+        if (ln === 'br') { trimSp(); emit('\n', false); return; }
+        // Text with no box (display:none anti-scrape text) is not selected.
+        const d = getComputedStyle(c).display;
+        if (d === 'none' || (d !== 'contents' && c.getClientRects().length === 0)) return;
+        const block = BLOCK_DISPLAY.has(d);
+        if (block) brk(1);
+        walk(c, c, hasStart, hasEnd);
+        if (block) brk(ln === 'p' ? 2 : 1);
+        if (isCell(c)) {
+          const nx = c.nextElementSibling;
+          if (isCell(nx) && r.intersectsNode(nx)) { trimSp(); emit('\t', false); }
         }
       };
       let root = r.commonAncestorContainer;
       if (root.nodeType === 9) root = root.documentElement;
       if (root.nodeType !== 1) {
-        add(textOf(root), wsOf(root.parentElement));
+        add(textOf(root), wsOf(elementParent(root)));
       } else {
         const w = root.closest('h2p-s');
-        if (w) wrapperText(w, w.parentElement);
-        else walk(root, root);
+        if (w) wrapperText(w, elementParent(w), true);
+        else walk(root, root, true, true);
       }
       trimSp();
       const out = parts.join('');
@@ -692,8 +771,10 @@
     }
 
     return { touchesWrapper, selectionText };
-  })();
+  };
   // END SHARED
+  const { touchesWrapper, selectionText } = makeSelectionText(
+    (n) => n.parentNode, (n) => n.nextSibling);
 
   function onCopy(e) {
     try {
