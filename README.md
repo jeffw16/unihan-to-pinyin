@@ -31,8 +31,10 @@ The extension does not touch text in `<title>`, `<code>`, `<pre>`, form fields, 
 of those places (for example, `editor.innerHTML += post.innerHTML`) is restored to plain text.
 
 The first pass over a page starts after the window `load` event and an idle callback, so that
-server-side-rendered pages (React, Vue) can hydrate undisturbed. On slow pages, annotation therefore
-appears only once loading has finished. The work is done in slices of about 8 ms.
+server-side-rendered pages (React, Vue) can hydrate undisturbed. If `load` is held up (a hung
+iframe or a long-running stream), the pass starts anyway 3 seconds after `DOMContentLoaded`. On
+slow pages, annotation therefore appears only once loading has finished, or after that delay. The
+work is done in slices of about 8 ms.
 
 The characters and pinyin are drawn with CSS, so the page's own text (`textContent`) is unchanged.
 A variation selector or combining mark stays attached to the character before it.
@@ -41,9 +43,11 @@ selection that includes annotated text puts the original Chinese characters on t
 Pinyin only mode, the whole original text of each annotated piece the selection touches). Copied
 text is plain text. Whitespace is collapsed the way the page shows it (preformatted text keeps its
 line breaks), table cells are separated by tabs, and hidden (`display: none`) text is left out.
+The extension listens for `copy` on `window` in the bubble phase, after the page's own handlers.
 Pages that build their own clipboard text from `getSelection().toString()` get the same text, because
 the extension patches `Selection.prototype.toString` in the page's own JavaScript world. A copy that
-the page has already handled with `preventDefault()` is left alone. For the same reason, Ctrl+F does
+the page has already handled or blocked (`preventDefault()`, `document.oncopy = () => false`) is
+left alone. For the same reason, Ctrl+F does
 not match annotated characters while annotation is on (turn the extension off to search), and
 `innerText` of annotated elements does not include the drawn characters.
 
@@ -62,7 +66,7 @@ other code runs in a separate world and is not affected):
 
 Limitation: `childNodes`, `children`, `querySelector`, and similar are not patched, so a script that
 indexes `parent.childNodes` by position sees the `<h2p-s>` wrapper where its Text node was. If the
-extension is reloaded or removed while a page is open, the annotations on that page are removed.
+extension is reloaded or removed while a page is open, the annotations on that page are removed the next time the page changes or is interacted with.
 XHTML documents (`application/xhtml+xml`) are supported.
 
 ## Running the generation script

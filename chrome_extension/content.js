@@ -59,6 +59,17 @@
     try { restoreAll(document); } catch (e) { /* nothing more to do */ }
   }
 
+  // A reloaded or removed extension leaves this script orphaned: chrome.runtime
+  // loses its id. Checking that is cheap, so hooks that run anyway call it.
+  function contextDead() {
+    if (stopped) return true;
+    let alive = false;
+    try { alive = !!(chrome.runtime && chrome.runtime.id); } catch (e) { alive = false; }
+    if (alive) return false;
+    stop();
+    return true;
+  }
+
   function safeSend(message) {
     return new Promise((resolve) => {
       try {
@@ -126,7 +137,7 @@
       if (CJK_TEST.test(root.nodeValue)) out.push(root);
       return null;
     }
-    let t0 = 0;
+    let limit = 0; // performance.now() deadline of the current step
     let calls = 0;
     let over = false;
     // The filter also checks the clock for nodes it would not return, so a
@@ -143,7 +154,7 @@
           res = CJK_TEST.test(n.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
         }
         if (res !== NodeFilter.FILTER_ACCEPT && (++calls & 127) === 0 &&
-            performance.now() - t0 > SLICE_MS) {
+            performance.now() > limit) {
           over = true;
           return NodeFilter.FILTER_ACCEPT;
         }
@@ -151,15 +162,21 @@
       },
     });
     return {
-      step() {
-        t0 = performance.now();
+      step(deadline) {
+        // The page may detach or move the node the walker rests on between
+        // slices; nextNode() would then end early or walk outside the root.
+        // Start over from the root: already wrapped text is rejected (h2p-s).
+        if (!root.isConnected) return true;
+        if (!root.contains(walker.currentNode)) { pending.add(root); return true; }
+        limit = deadline;
         over = false;
         let k = 0;
         let n;
         while ((n = walker.nextNode())) {
           if (over) return false; // sentinel, not a real match
+          if (!root.contains(n)) { pending.add(root); return true; }
           out.push(n);
-          if ((++k & 63) === 0 && performance.now() - t0 > SLICE_MS) return false;
+          if ((++k & 63) === 0 && performance.now() > limit) return false;
         }
         return true;
       },
@@ -167,15 +184,20 @@
   }
 
   // Collect from all roots into one shared array, one time slice per idle
-  // callback. Returns false if cancelled.
+  // callback; the budget of a slice is shared by all roots, and a new idle
+  // callback is awaited only when it runs out. Returns false if cancelled.
   async function collectAll(roots, nodes, gen) {
+    let deadline = 0; // already expired: the first step waits for an idle callback
     for (const r of roots) {
       const walk = beginCollect(r, nodes);
       if (!walk) continue;
       for (;;) {
-        await nextIdle();
-        if (gen !== generation || stopped) return false;
-        if (!r.isConnected || walk.step()) break;
+        if (performance.now() >= deadline) {
+          await nextIdle();
+          if (gen !== generation || stopped) return false;
+          deadline = performance.now() + SLICE_MS;
+        }
+        if (walk.step(deadline)) break;
       }
     }
     return true;
@@ -322,10 +344,11 @@
 
   // Process queued roots in ~8 ms slices (collection, lookup and rendering).
   async function processQueue(gen) {
-    if (working) return;
+    if (working || contextDead()) return;
     working = true;
     try {
       while (pending.size && !stopped && gen === generation && mode !== 1) {
+        if (contextDead()) break;
         checkDesignMode(); // trust the live document.designMode, not a flag
         if (gen !== generation) break;
         if (designOn) { pending = new Set(); break; }
@@ -442,7 +465,7 @@
   }
 
   function onMutations(mutations) {
-    if (stopped || mode === 1) return;
+    if (contextDead() || mode === 1) return;
     let any = false;
     let holders = null;
     let editables = null;
@@ -465,6 +488,7 @@
       } else if (isTag(m.target, ORIG_TAG)) {
         (holders || (holders = new Set())).add(m.target);
       } else {
+        if (!m.addedNodes.length) continue; // removals need no skip check
         const tgt = m.target;
         const skippedHere = tgt.nodeType === Node.ELEMENT_NODE && isSkippedElement(tgt) &&
           !tgt.closest('h2p-s');
@@ -475,10 +499,19 @@
             continue;
           }
           if (n.nodeType === Node.ELEMENT_NODE) {
-            if (isTag(n, TAG)) continue;
+            if (isTag(n, TAG)) {
+              // A wrapper arriving alone (cloned, moved): stripAdded keeps it
+              // unless it landed in a skipped place.
+              if (!(n.parentElement && n.parentElement.closest('h2p-s'))) {
+                (strip || (strip = [])).push(n);
+              }
+              continue;
+            }
             if (n.closest && n.closest('h2p-s')) continue;
-            // An element that is itself editable and arrives carrying wrappers.
-            if (isEditableAttr(n)) (strip || (strip = [])).push(n);
+            // An element carrying wrappers (into <pre>, <code>, <ruby>, or its
+            // own skipped descendants) or itself editable: stripAdded checks
+            // each wrapper against the skip list.
+            if (n.querySelector('h2p-s') || isEditableAttr(n)) (strip || (strip = [])).push(n);
           } else if (n.nodeType !== Node.TEXT_NODE) {
             continue;
           } else if (n.parentElement && n.parentElement.closest('h2p-s')) {
@@ -516,7 +549,7 @@
   // early signals (focus, selection, mouse, key, input), at the top of every
   // processQueue batch, and in applyMode.
   function checkDesignMode() {
-    if (stopped || !started) return;
+    if (contextDead() || !started) return;
     const on = document.designMode === 'on';
     if (on === designOn) return;
     designOn = on;
@@ -697,23 +730,42 @@
     if (mode !== 1 && !designOn && document.body) schedule(document.body);
   }
 
-  // The first full pass waits for window 'load' plus an idle callback, so
-  // SSR hydration (React/Vue) is not disturbed by wrappers appearing under it.
+  // The first full pass waits for window 'load' (so SSR hydration with
+  // React/Vue is not disturbed by wrappers appearing under it), or, when load
+  // is held up (hung iframe, long stream), START_FALLBACK_MS after
+  // DOMContentLoaded, then for an idle callback.
+  const START_FALLBACK_MS = 3000;
   function startAfterLoad() {
-    const begin = () => idle(() => {
-      if (stopped || started) return;
-      started = true;
-      designOn = document.designMode === 'on';
-      observeNow();
-      if (mode !== 1 && !designOn && document.body) schedule(document.body);
-    });
-    if (document.readyState === 'complete') begin();
-    else window.addEventListener('load', begin, { once: true });
+    let queued = false;
+    let timer = null;
+    const begin = () => {
+      if (queued) return;
+      queued = true;
+      clearTimeout(timer);
+      window.removeEventListener('load', begin);
+      document.removeEventListener('DOMContentLoaded', arm);
+      idle(() => {
+        if (stopped || started) return;
+        started = true;
+        designOn = document.designMode === 'on';
+        observeNow();
+        if (mode !== 1 && !designOn && document.body) schedule(document.body);
+      });
+    };
+    const arm = () => {
+      if (!queued && !timer) timer = setTimeout(begin, START_FALLBACK_MS);
+    };
+    if (document.readyState === 'complete') { begin(); return; }
+    window.addEventListener('load', begin, { once: true });
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', arm, { once: true });
+    else arm();
   }
 
   function init() {
     observer = new MutationObserver(onMutations);
-    document.addEventListener('copy', onCopy, true);
+    // Bubble phase on window: runs after the page's own copy handlers (and
+    // document.oncopy), so pages that block copying or add a credit line win.
+    window.addEventListener('copy', onCopy);
     for (const type of ['focusin', 'input', 'selectionchange', 'mousedown', 'keydown']) {
       document.addEventListener(type, checkDesignMode, true);
     }
