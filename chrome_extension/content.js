@@ -32,6 +32,11 @@
   const cache = new Map(); // char -> pinyin string (only chars with a mapping)
   const missing = new Set(); // chars known to have no mapping
   let observer = null;
+  let sweeper = null; // DOM-only observer that unwraps arriving wrappers after stop()
+  // Counts page mutations that removed nodes (a move is a removal plus an
+  // insertion); a resumable walk compares it to notice that the tree changed
+  // under it between slices.
+  let removals = 0;
   let pending = new Set(); // roots to scan
   let throttleTimer = null;
   // Roots whose mapping lookup failed. They are retried with growing backoff
@@ -57,6 +62,16 @@
     clearTimeout(deferredTimer);
     throttleTimer = deferredTimer = null;
     try { restoreAll(document); } catch (e) { /* nothing more to do */ }
+    // Wrappers can still arrive afterwards (Turbo/PJAX restoring a cloned
+    // snapshot of the body); unwrapping them needs no extension context.
+    try {
+      if (!sweeper && document.documentElement) {
+        sweeper = new MutationObserver((records) => {
+          for (const m of records) for (const n of m.addedNodes) if (n.isConnected) unwrapIn(n);
+        });
+        sweeper.observe(document.documentElement, { childList: true, subtree: true });
+      }
+    } catch (e) { /* nothing more to do */ }
   }
 
   // A reloaded or removed extension leaves this script orphaned: chrome.runtime
@@ -138,6 +153,7 @@
       return null;
     }
     let limit = 0; // performance.now() deadline of the current step
+    let seen = removals; // `removals` when the last step ended
     let calls = 0;
     let over = false;
     // The filter also checks the clock for nodes it would not return, so a
@@ -167,16 +183,19 @@
         // slices; nextNode() would then end early or walk outside the root.
         // Start over from the root: already wrapped text is rejected (h2p-s).
         if (!root.isConnected) return true;
-        if (!root.contains(walker.currentNode)) { pending.add(root); return true; }
+        // The walker rests on a node; if the page moved that node (or an
+        // ancestor) within the root, nextNode() would continue from its new
+        // place and skip or repeat parts. Same cure: start over later.
+        if (seen !== removals || !root.contains(walker.currentNode)) { pending.add(root); return true; }
         limit = deadline;
         over = false;
         let k = 0;
         let n;
         while ((n = walker.nextNode())) {
-          if (over) return false; // sentinel, not a real match
+          if (over) { seen = removals; return false; } // sentinel, not a real match
           if (!root.contains(n)) { pending.add(root); return true; }
           out.push(n);
-          if ((++k & 63) === 0 && performance.now() > limit) return false;
+          if ((++k & 63) === 0 && performance.now() > limit) { seen = removals; return false; }
         }
         return true;
       },
@@ -188,16 +207,22 @@
   // callback is awaited only when it runs out. Returns false if cancelled.
   async function collectAll(roots, nodes, gen) {
     let deadline = 0; // already expired: the first step waits for an idle callback
+    const budget = async () => {
+      if (performance.now() < deadline) return true;
+      await nextIdle();
+      if (gen !== generation || stopped) return false;
+      deadline = performance.now() + SLICE_MS;
+      return true;
+    };
     for (const r of roots) {
+      // Before every root, so thousands of tiny roots (added Text nodes) do
+      // not run in one task.
+      if (!(await budget())) return false;
       const walk = beginCollect(r, nodes);
       if (!walk) continue;
       for (;;) {
-        if (performance.now() >= deadline) {
-          await nextIdle();
-          if (gen !== generation || stopped) return false;
-          deadline = performance.now() + SLICE_MS;
-        }
         if (walk.step(deadline)) break;
+        if (!(await budget())) return false;
       }
     }
     return true;
@@ -298,6 +323,7 @@
     arm();
     const wrapper = document.createElement('h2p-s');
     const holder = document.createElement('h2p-o');
+    wrapper.setAttribute('data-m', String(mode));
     parent.insertBefore(wrapper, node);
     holder.appendChild(node);
     kept.set(wrapper, node);
@@ -309,6 +335,7 @@
     const holder = originalNodeOf(wrapper);
     if (!holder || !holder.firstChild) return;
     while (holder.nextSibling) wrapper.removeChild(holder.nextSibling);
+    wrapper.setAttribute('data-m', String(mode));
     wrapper.appendChild(buildFragment(holder.firstChild.nodeValue));
   }
 
@@ -324,6 +351,13 @@
       t = document.createTextNode(holder.textContent);
     }
     w.parentNode.replaceChild(t, w);
+  }
+
+  // Give the page's Text node back for `n` if it is a wrapper, or for every
+  // wrapper inside it.
+  function unwrapIn(n) {
+    if (isTag(n, TAG)) unwrap(n);
+    else if (n.nodeType === Node.ELEMENT_NODE) for (const w of n.querySelectorAll('h2p-s')) unwrap(w);
   }
 
   function restoreAll(root) {
@@ -463,19 +497,40 @@
 
   // Wrappers that arrive in a place we never annotate (editable region,
   // designMode, <pre>, <code>, ...), e.g. editor.innerHTML += post.innerHTML:
-  // give their Text nodes back. Runs inside mutateQuietly.
-  function stripAdded(n) {
+  // give their Text nodes back. One rendered in another mode (a clone or a
+  // snapshot kept from before a mode change) is queued for re-rendering.
+  // Runs inside mutateQuietly.
+  function stripAdded(n, requeue) {
+    const check = (w) => {
+      if (isSkippedElement(w.parentElement)) unwrap(w);
+      else if (w.getAttribute('data-m') !== String(mode)) requeue(w);
+    };
     if (isTag(n, TAG)) {
-      if (isSkippedElement(n.parentElement)) unwrap(n);
+      check(n);
     } else if (n.nodeType === Node.ELEMENT_NODE) {
       for (const w of n.querySelectorAll('h2p-s')) {
-        if (w.parentNode && isSkippedElement(w.parentElement)) unwrap(w);
+        if (w.parentNode) check(w);
       }
     }
   }
 
+  // Off mode: nothing is annotated, so any wrapper that shows up (cloned,
+  // restored from a snapshot, moved in from another document) is unwrapped.
+  function onMutationsOff(mutations) {
+    let found = null;
+    for (const m of mutations) {
+      if (m.type !== 'childList') continue;
+      for (const n of m.addedNodes) if (n.isConnected) (found || (found = [])).push(n);
+    }
+    if (found) mutateQuietly(() => { for (const n of found) if (n.isConnected) unwrapIn(n); });
+  }
+
   function onMutations(mutations) {
-    if (contextDead() || mode === 1) return;
+    if (contextDead()) return;
+    for (const m of mutations) {
+      if (m.type === 'childList' && m.removedNodes.length) { removals++; break; }
+    }
+    if (mode === 1) { onMutationsOff(mutations); return; }
     let any = false;
     let holders = null;
     let editables = null;
@@ -510,8 +565,8 @@
           }
           if (n.nodeType === Node.ELEMENT_NODE) {
             if (isTag(n, TAG)) {
-              // A wrapper arriving alone (cloned, moved): stripAdded keeps it
-              // unless it landed in a skipped place.
+              // A wrapper arriving alone (cloned, moved): stripAdded unwraps
+              // it in a skipped place and re-renders it after a mode change.
               if (!(n.parentElement && n.parentElement.closest('h2p-s'))) {
                 (strip || (strip = [])).push(n);
               }
@@ -536,7 +591,7 @@
       mutateQuietly(() => {
         const requeue = (r) => { pending.add(r); any = true; };
         if (holders) for (const h of holders) repairHolder(h, requeue);
-        if (strip) for (const n of strip) if (n.isConnected) stripAdded(n);
+        if (strip) for (const n of strip) if (n.isConnected) stripAdded(n, requeue);
         if (editables) {
           for (const e of editables) {
             if (!e.isConnected) continue;
@@ -620,6 +675,18 @@
       const root = r.commonAncestorContainer;
       if (root.nodeType !== 1 && root.nodeType !== 9 && root.nodeType !== 11) return false;
       const w = document.createTreeWalker(root, 1); // elements only
+      // The first element after the range end (null: none inside root). The
+      // walk below stops there by identity, with no per-element comparison.
+      let stop = null;
+      const endChild = ec.childNodes[r.endOffset];
+      if (endChild !== undefined) {
+        w.currentNode = endChild;
+        stop = endChild.nodeType === 1 ? endChild : w.nextNode();
+      } else {
+        // Nothing after the end boundary inside ec: continue after ec.
+        w.currentNode = ec;
+        while ((stop = w.nextSibling()) === null && w.parentNode() !== null);
+      }
       let n = null;
       const child = sc.childNodes[r.startOffset];
       if (child !== undefined) {
@@ -630,8 +697,7 @@
         w.currentNode = sc;
         while ((n = w.nextSibling()) === null && w.parentNode() !== null);
       }
-      for (; n !== null; n = w.nextNode()) {
-        if (r.comparePoint(n, 0) > 0) return false; // starts after the range ends
+      for (; n !== null && n !== stop; n = w.nextNode()) {
         if (n.localName === 'h2p-s') return true;
       }
       return false;
@@ -745,8 +811,10 @@
         if (OMIT.has(ln)) return;
         if (ln === 'br') { trimSp(); emit('\n', false); return; }
         // Text with no box (display:none anti-scrape text) is not selected.
+        // checkVisibility() is false without a box; display: contents has
+        // none either, but its children do, so that one is let through.
         const d = getComputedStyle(c).display;
-        if (d === 'none' || (d !== 'contents' && c.getClientRects().length === 0)) return;
+        if (!c.checkVisibility() && d !== 'contents') return;
         const block = BLOCK_DISPLAY.has(d);
         if (block) brk(1);
         walk(c, c, hasStart, hasEnd);

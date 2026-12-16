@@ -13,12 +13,16 @@
     "js": ["main-world.js"],
     "run_at": "document_start",
     "all_frames": true,
+    "match_about_blank": true,
+    "match_origin_as_fallback": true,
     "world": "MAIN"
   }, {
     "matches": ["http://*/*", "https://*/*"],
     "js": ["content.js"],
     "css": ["content.css"],
     "run_at": "document_idle",
-    "all_frames": true
+    "all_frames": true,
+    "match_about_blank": true,
+    "match_origin_as_fallback": true
   }]
 }

@@ -29,6 +29,13 @@ on that character. For example, 行 is always shown as xíng, never háng, and �
 The extension does not touch text in `<title>`, `<code>`, `<pre>`, form fields, editable regions
 (including `designMode`), or existing `<ruby>` annotations. Annotated text that a page moves into one
 of those places (for example, `editor.innerHTML += post.innerHTML`) is restored to plain text.
+Each wrapper records the mode it was drawn in (a `data-m` attribute). A wrapper that arrives later,
+such as a cloned node or a body snapshot that Turbo or PJAX puts back, is redrawn if that mode is no
+longer the current one, and unwrapped in Off mode. After the extension has stopped (it was reloaded
+or removed), wrappers that arrive are unwrapped too.
+
+The extension also runs in `about:blank` and `srcdoc` frames of pages it runs on (for example,
+the preview frame of an editor), because the page can move or copy annotated nodes into them.
 
 The first pass over a page starts after the window `load` event and an idle callback, so that
 server-side-rendered pages (React, Vue) can hydrate undisturbed. If `load` is held up (a hung
@@ -67,20 +74,30 @@ other code runs in a separate world and is not affected):
 - `before`, `after`, `replaceWith`, and `remove` called on a kept Text node (Svelte, for one, uses
   `anchor.before(node)`) act on its wrapper too, so the new nodes appear next to the annotated text
   at once instead of inside the hidden holder. For `replaceWith` and `remove` the page's Text node
-  ends up detached, as it would natively.
+  ends up detached, as it would natively. If the page has already detached the wrapper (for
+  example, by clearing the parent's `textContent`), the kept node has no parent as far as the page
+  can tell, so `before`, `after`, and `replaceWith` do nothing, as they do natively.
 - `parentNode` and `parentElement` of a kept Text node return the element the page put it in, and
   `nextSibling`, `previousSibling`, `firstChild`, and `lastChild` return the page's Text node rather
-  than the wrapper.
+  than the wrapper. A wrapper whose holder is empty (the page moved its Text node elsewhere and the
+  extension has not tidied up yet) is skipped.
 - `Selection.prototype.toString` returns the original characters of annotated text (see above).
 
-The patches stay inert, plain pass-throughs to the native members, in a document until the
-extension has annotated something in it (the content script then signals the page's world with an
-`h2p-armed` event), so pages with nothing to annotate pay almost nothing. Once armed, a patched
-getter costs a couple of native reads more than the native one. Patched functions and getters
+The getters and `Selection.prototype.toString` stay inert, plain pass-throughs to the native
+members, in a document until the extension has annotated something in it (the content script then
+signals the page's world with an `h2p-armed` event), so pages with nothing to annotate pay almost
+nothing. The methods (`removeChild` and the others) are always active, because their check is only
+a null test and a few native reads. Once armed, a patched getter costs a couple of native reads more
+than the native one; no hot path relies on a caught exception, and a `Selection.toString()` over a
+wide range that contains no annotated text costs about the same as the native call.
+`document.open()` is wrapped as well, because it erases the window's event listeners, including the
+one that arms the getters; the wrapper puts it back. Patched functions and getters
 look native: they keep the property attributes of the members they replace, and
 `Function.prototype.toString` (also patched) reports `function name() { [native code] }` for them.
-This is camouflage for naive checks, not a security boundary: a page can still tell by timing, by
-stack traces, or by looking at `h2p-s` elements in the DOM.
+The patches are installed in `about:blank` and `srcdoc` frames too, and a frame and its same-origin
+ancestors share their lists of patched functions, so one frame's `toString` also covers another's
+functions. This is camouflage for naive checks, not a security boundary: a page can still tell by
+timing, by stack traces, or by looking at `h2p-s` elements in the DOM.
 
 `<h2p-s>` and `<h2p-o>` are the extension's own tags. A page that has markup with these tag names
 of its own (or an `h2p-o` that contains a Text node and sits in an `h2p-s`) will be treated as if
