@@ -2,11 +2,22 @@
 
 import json
 import os
+import sys
 
 # Resolve paths relative to the repo root so the script works from any directory.
 base_dir = os.path.dirname(os.path.abspath(__file__))
 
 input_file = os.path.join(base_dir, 'Unihan_Readings.txt')
+
+if not os.path.isfile(input_file):
+    print(
+        'Error: Unihan_Readings.txt was not found at ' + input_file + '.\n'
+        'Download Unihan.zip from https://www.unicode.org/Public/UCD/latest/ucd/Unihan.zip '
+        'and place Unihan_Readings.txt in the repo root (see "Running the generation script" '
+        'in the README).',
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 # The pinyin data is written into the Chrome extension, which loads it at runtime.
 extension_data_dir = os.path.join(base_dir, 'chrome_extension', 'data')

@@ -13,7 +13,7 @@ The extension is installed unpacked:
 Chrome 116 or later is required.
 
 ## Modes
-Click the extension's toolbar icon (or open its options) to choose a mode. Changes apply right
+Click the extension in Chrome's Extensions (puzzle-piece) menu, or pin it to keep it on the toolbar, to choose a mode. Changes apply right
 away, without reloading the page.
 
 - **Above characters** (the default): pinyin is shown above each Chinese character using the
