@@ -33,10 +33,11 @@
   const missing = new Set(); // chars known to have no mapping
   let observer = null;
   let sweeper = null; // DOM-only observer that unwraps arriving wrappers after stop()
-  // Counts page mutations that removed nodes (a move is a removal plus an
-  // insertion); a resumable walk compares it to notice that the tree changed
-  // under it between slices.
-  let removals = 0;
+  let rootWatcher = null; // notices that document.open() replaced documentElement
+  // Nodes the page removed (a move is a removal plus an insertion) while a
+  // pass was running; a resumable walk checks its resting place against it.
+  // Only filled while `working`, so idle pages pay nothing.
+  const removedNodes = new WeakSet();
   let pending = new Set(); // roots to scan
   let throttleTimer = null;
   // Roots whose mapping lookup failed. They are retried with growing backoff
@@ -58,6 +59,7 @@
   function stop() {
     stopped = true;
     if (observer) observer.disconnect();
+    if (rootWatcher) rootWatcher.disconnect();
     clearTimeout(throttleTimer);
     clearTimeout(deferredTimer);
     throttleTimer = deferredTimer = null;
@@ -65,11 +67,13 @@
     // Wrappers can still arrive afterwards (Turbo/PJAX restoring a cloned
     // snapshot of the body); unwrapping them needs no extension context.
     try {
-      if (!sweeper && document.documentElement) {
+      if (!sweeper) {
         sweeper = new MutationObserver((records) => {
           for (const m of records) for (const n of m.addedNodes) if (n.isConnected) unwrapIn(n);
         });
-        sweeper.observe(document.documentElement, { childList: true, subtree: true });
+        // The document itself, not documentElement: document.open() replaces
+        // the latter, and an observer registration on the former survives.
+        sweeper.observe(document, { childList: true, subtree: true });
       }
     } catch (e) { /* nothing more to do */ }
   }
@@ -153,9 +157,12 @@
       return null;
     }
     let limit = 0; // performance.now() deadline of the current step
-    let seen = removals; // `removals` when the last step ended
     let calls = 0;
     let over = false;
+    // Where the walk rests between slices: [node, its parent] from the node the
+    // walker stands on up to `root`. Rebuilt at the end of every slice.
+    let chain = null;
+    let done = null; // Set of the nodes pushed to `out`, once a re-descent can repeat some
     // The filter also checks the clock for nodes it would not return, so a
     // long run of non-matching nodes cannot overrun the slice. Returning
     // ACCEPT for a text node it would REJECT, or an element it would SKIP,
@@ -177,25 +184,45 @@
         return res;
       },
     });
+    const record = () => {
+      chain = [];
+      for (let n = walker.currentNode; n; n = n.parentNode) {
+        removedNodes.delete(n); // earlier removals are history; it is in place now
+        chain[chain.length] = [n, n.parentNode];
+        if (n === root) break;
+      }
+    };
+    // The page may move or detach the node the walker rests on, or one of its
+    // ancestors, between slices; nextNode() would then continue from the new
+    // place and skip or repeat parts. Removals elsewhere do not matter. If a
+    // link of the chain broke, continue from the deepest node whose whole
+    // chain up to the root is intact (nextNode() then descends into it again;
+    // the nodes collected twice are dropped).
+    const reposition = () => {
+      if (chain === null) return;
+      const last = chain.length - 1;
+      if (last < 0 || chain[last][0] !== root) { walker.currentNode = root; done = new Set(out); return; }
+      let k = last - 1; // the root itself may move; the walk stays inside it
+      while (k >= 0 && chain[k][0].parentNode === chain[k][1] && !removedNodes.has(chain[k][0])) k--;
+      if (k < 0) return;
+      walker.currentNode = chain[k + 1][0];
+      if (done === null) done = new Set(out);
+    };
     return {
       step(deadline) {
-        // The page may detach or move the node the walker rests on between
-        // slices; nextNode() would then end early or walk outside the root.
-        // Start over from the root: already wrapped text is rejected (h2p-s).
         if (!root.isConnected) return true;
-        // The walker rests on a node; if the page moved that node (or an
-        // ancestor) within the root, nextNode() would continue from its new
-        // place and skip or repeat parts. Same cure: start over later.
-        if (seen !== removals || !root.contains(walker.currentNode)) { pending.add(root); return true; }
+        reposition();
         limit = deadline;
         over = false;
         let k = 0;
         let n;
         while ((n = walker.nextNode())) {
-          if (over) { seen = removals; return false; } // sentinel, not a real match
-          if (!root.contains(n)) { pending.add(root); return true; }
-          out.push(n);
-          if ((++k & 63) === 0 && performance.now() > limit) { seen = removals; return false; }
+          if (over) { record(); return false; } // sentinel, not a real match
+          if (done === null || !done.has(n)) {
+            out.push(n);
+            if (done !== null) done.add(n);
+          }
+          if ((++k & 63) === 0 && performance.now() > limit) { record(); return false; }
         }
         return true;
       },
@@ -379,8 +406,10 @@
   }
 
   function observeNow() {
-    if (!observer || stopped || !started || !document.documentElement) return;
-    observer.observe(document.documentElement, {
+    if (!observer || stopped || !started) return;
+    // The document, not documentElement: document.open() replaces the latter,
+    // and an observer registration on the former survives.
+    observer.observe(document, {
       childList: true, subtree: true, characterData: true,
       attributes: true, attributeFilter: ['contenteditable'],
     });
@@ -502,8 +531,12 @@
   // Runs inside mutateQuietly.
   function stripAdded(n, requeue) {
     const check = (w) => {
-      if (isSkippedElement(w.parentElement)) unwrap(w);
-      else if (w.getAttribute('data-m') !== String(mode)) requeue(w);
+      if (isSkippedElement(w.parentElement)) {
+        unwrap(w);
+      } else {
+        arm(); // a kept wrapper: the page-world patches must be active
+        if (w.getAttribute('data-m') !== String(mode)) requeue(w);
+      }
     };
     if (isTag(n, TAG)) {
       check(n);
@@ -527,8 +560,10 @@
 
   function onMutations(mutations) {
     if (contextDead()) return;
-    for (const m of mutations) {
-      if (m.type === 'childList' && m.removedNodes.length) { removals++; break; }
+    if (working) {
+      for (const m of mutations) {
+        if (m.type === 'childList') for (const n of m.removedNodes) removedNodes.add(n);
+      }
     }
     if (mode === 1) { onMutationsOff(mutations); return; }
     let any = false;
@@ -884,40 +919,79 @@
   // is held up (hung iframe, long stream), START_FALLBACK_MS after
   // DOMContentLoaded, then for an idle callback.
   const START_FALLBACK_MS = 3000;
-  function startAfterLoad() {
-    let queued = false;
-    let timer = null;
-    const begin = () => {
-      if (queued) return;
-      queued = true;
-      clearTimeout(timer);
-      window.removeEventListener('load', begin);
-      document.removeEventListener('DOMContentLoaded', arm);
-      idle(() => {
-        if (stopped || started) return;
-        started = true;
-        designOn = document.designMode === 'on';
-        observeNow();
-        if (mode !== 1 && !designOn && document.body) schedule(document.body);
-      });
-    };
-    const arm = () => {
-      if (!queued && !timer) timer = setTimeout(begin, START_FALLBACK_MS);
-    };
-    if (document.readyState === 'complete') { begin(); return; }
-    window.addEventListener('load', begin, { once: true });
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', arm, { once: true });
-    else arm();
+  let startWanted = false; // the mode is known; the first pass may be scheduled
+  let startQueued = false;
+  let startTimer = null;
+
+  // The page's own state at the first pass: wrappers that came with the page
+  // (a restored snapshot, server-rendered markup) get the same treatment as
+  // wrappers that arrive later.
+  function adoptExisting() {
+    if (mode === 1) { mutateQuietly(() => restoreAll(document)); return; }
+    const root = document.documentElement;
+    if (!root) return;
+    mutateQuietly(() => stripAdded(root, (r) => pending.add(r)));
   }
 
-  function init() {
-    observer = new MutationObserver(onMutations);
+  function beginStart() {
+    if (startQueued) return;
+    startQueued = true;
+    clearTimeout(startTimer);
+    window.removeEventListener('load', beginStart);
+    document.removeEventListener('DOMContentLoaded', armStart);
+    idle(() => {
+      if (stopped || started) return;
+      started = true;
+      designOn = document.designMode === 'on';
+      observeNow();
+      adoptExisting();
+      if (mode !== 1 && !designOn && document.body) schedule(document.body);
+    });
+  }
+  function armStart() {
+    if (!startQueued && !startTimer) startTimer = setTimeout(beginStart, START_FALLBACK_MS);
+  }
+  // Idempotent: the same listener functions are never added twice.
+  function listenStart() {
+    if (!startWanted || startQueued || started || stopped) return;
+    if (document.readyState === 'complete') { beginStart(); return; }
+    window.addEventListener('load', beginStart);
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', armStart);
+    else armStart();
+  }
+
+  // Idempotent as well, since document.open() (and write()/writeln() after
+  // load) removes every listener of the window and the document.
+  function installListeners() {
     // Bubble phase on window: runs after the page's own copy handlers (and
     // document.oncopy), so pages that block copying or add a credit line win.
     window.addEventListener('copy', onCopy);
     for (const type of ['focusin', 'input', 'selectionchange', 'mousedown', 'keydown']) {
       document.addEventListener(type, checkDesignMode, true);
     }
+  }
+
+  // document.open() replaced documentElement (so the page's old content is
+  // gone, and our listeners with it): put everything back. The mutation
+  // observers survive; the new content arrives through them.
+  function onRootReplaced() {
+    if (contextDead()) return;
+    installListeners();
+    if (armed) {
+      try { window.dispatchEvent(new Event('h2p-armed')); } catch (e) { /* patches stay inert */ }
+    }
+    listenStart();
+  }
+
+  function init() {
+    observer = new MutationObserver(onMutations);
+    rootWatcher = new MutationObserver((records) => {
+      for (const m of records) {
+        if (m.target === document) { onRootReplaced(); return; }
+      }
+    });
+    rootWatcher.observe(document, { childList: true });
+    installListeners();
     try {
       chrome.storage.onChanged.addListener((changes, area) => {
         if (area === 'sync' && changes[MODE_KEY]) {
@@ -929,7 +1003,8 @@
         if (chrome.runtime.lastError) { stop(); return; }
         const v = data && data[MODE_KEY];
         mode = (v === 0 || v === 1 || v === 2) ? v : DEFAULT_MODE;
-        startAfterLoad();
+        startWanted = true;
+        listenStart();
       });
     } catch (e) {
       stop();

@@ -17,8 +17,10 @@
 // Until content.js annotates something in this document (it then fires the
 // 'h2p-armed' event) the getters and Selection.toString are plain pass-throughs
 // to the native member; the methods cost a null check and a couple of native
-// reads. document.open() is wrapped too, because it erases the event listener.
-// Patched functions report "[native code]" from Function.prototype.toString.
+// reads. document.open(), write() and writeln() are wrapped too, because they
+// erase the event listener.
+// Patched functions report "[native code]" from Function.prototype.toString
+// (per frame: another frame's own toString is not covered).
 // Not patched (too invasive): childNodes, children, querySelector* and the
 // like still show the h2p-s wrapper; a framework that indexes into
 // parent.childNodes by position sees the wrapper in place of its Text node.
@@ -30,6 +32,12 @@
   const apply = Reflect.apply;
   const NOARGS = Object.freeze([]);
   const own = Object.getOwnPropertyDescriptor;
+  // Everything this script needs after startup is captured here, so that later
+  // changes to page-reachable members (window.addEventListener, array
+  // iteration, Array.prototype.push, ...) cannot reach it.
+  const win = window;
+  const callFn = Function.prototype.call;
+  const nAddListener = callFn.bind(EventTarget.prototype.addEventListener);
 
   // Set by content.js (via an event, which crosses the world boundary
   // synchronously) just before it creates the first wrapper. A live
@@ -38,8 +46,8 @@
   // too slow for getters that page code calls in loops.
   let armed = false;
   const onArmed = () => { armed = true; };
-  window.addEventListener('h2p-armed', onArmed, true);
-  let registerReg = null; // set below; document.open() calls it
+  const listenArmed = () => nAddListener(win, 'h2p-armed', onArmed, true);
+  listenArmed();
 
   const nativeRemove = NP.removeChild;
   const nativeInsert = NP.insertBefore;
@@ -48,7 +56,6 @@
   // Function.prototype.call once keeps them immune to page code that later
   // replaces call / apply, and is about twice as fast as Reflect.apply here:
   // these run on every parentNode / nextSibling read the page makes.
-  const callFn = Function.prototype.call;
   const g = (name) => callFn.bind(own(NP, name).get);
   const nParentNode = g('parentNode');
   const nParentElement = g('parentElement');
@@ -133,11 +140,12 @@
     let seen = false;
     for (let c = nFirst(holder); c !== null; c = nextOf(c)) {
       if (c === child) seen = true;
-      else (seen ? after : before).push(c);
+      else if (seen) after[after.length] = c;
+      else before[before.length] = c;
     }
-    for (const c of before) apply(nativeInsert, parent, [c, w]);
+    for (let i = 0; i < before.length; i++) apply(nativeInsert, parent, [before[i], w]);
     const ref = nextOf(w);
-    for (const c of after) apply(nativeInsert, parent, [c, ref]);
+    for (let i = 0; i < after.length; i++) apply(nativeInsert, parent, [after[i], ref]);
   }
 
   const patches = {
@@ -235,20 +243,39 @@
   for (const name of Object.keys(childNodeMethods)) define(CDP, name, childNodeMethods[name]);
 
   // document.open() erases the window's event listeners, which would leave
-  // the 'h2p-armed' listener gone and the getters never armed. Register it
-  // again afterwards (the same listener, so no duplicate).
-  const openHolder = {
+  // the 'h2p-armed' listener gone and the getters never armed. So do write()
+  // and writeln() on a document that has finished loading (they run the open
+  // steps themselves). Register it again afterwards (the same listener, so no
+  // duplicate). Arguments, return value, and exceptions pass through.
+  const nativeOpen = own(Document.prototype, 'open').value;
+  const nativeWrite = own(Document.prototype, 'write').value;
+  const nativeWriteln = own(Document.prototype, 'writeln').value;
+  const docMethods = {
     open() {
       try {
         return apply(nativeOpen, this, arguments);
       } finally {
-        window.addEventListener('h2p-armed', onArmed, true);
-        if (registerReg !== null) registerReg();
+        listenArmed();
+      }
+    },
+    write() {
+      try {
+        return apply(nativeWrite, this, arguments);
+      } finally {
+        listenArmed();
+      }
+    },
+    writeln() {
+      try {
+        return apply(nativeWriteln, this, arguments);
+      } finally {
+        listenArmed();
       }
     },
   };
-  const nativeOpen = own(Document.prototype, 'open').value;
-  define(Document.prototype, 'open', openHolder.open);
+  define(Document.prototype, 'open', docMethods.open);
+  define(Document.prototype, 'write', docMethods.write);
+  define(Document.prototype, 'writeln', docMethods.writeln);
 
   // Getters (gated by `armed`, since page code calls them in tight loops;
   // the methods above need no gate: after the null check their cost is a few
@@ -542,73 +569,24 @@
 
   // Function.prototype.toString must not give the patches away. Patched
   // functions answer with the text a native function has; the replacement
-  // itself is listed too. Everything else goes to the original.
-  //
-  // This script also runs in same-origin about:blank / srcdoc frames (see
-  // manifest.json), and a page can ask a frame's toString about a function of
-  // its parent (or the other way round). So each frame hands its list of
-  // patched functions to its ancestors, and takes theirs, in an event the page
-  // never sees (a capturing window listener installed before any page script
-  // runs, which stops the event). A cross-origin ancestor is not reachable and
-  // is skipped.
+  // itself is listed too. Everything else goes to the original. This is per
+  // frame: each frame (this script also runs in about:blank and srcdoc frames)
+  // covers only its own patched functions, so a page can still ask another
+  // frame's untouched Function.prototype.toString about them.
   const FP = Function.prototype;
   const nativeFnToString = FP.toString;
   const fakeSource = new WeakMap();
   const mapGet = WeakMap.prototype.get;
-  const foreign = []; // WeakRefs to the lists of related frames
-  const sourceOf = (fn) => {
-    let s = apply(mapGet, fakeSource, [fn]);
-    if (s !== undefined) return s;
-    for (let i = 0; i < foreign.length; i++) {
-      const m = foreign[i].deref();
-      if (m !== undefined && (s = apply(mapGet, m, [fn])) !== undefined) return s;
-    }
-    return undefined;
-  };
+  const mapSet = WeakMap.prototype.set;
   const fnToString = {
     toString() {
-      const s = sourceOf(this);
+      const s = apply(mapGet, fakeSource, [this]);
       return s === undefined ? apply(nativeFnToString, this, arguments) : s;
     },
   }.toString;
-  disguised.push(fnToString);
-  for (const fn of disguised) {
-    WeakMap.prototype.set.call(fakeSource, fn, 'function ' + fn.name + '() { [native code] }');
+  disguised[disguised.length] = fnToString;
+  for (let i = 0; i < disguised.length; i++) {
+    apply(mapSet, fakeSource, [disguised[i], 'function ' + disguised[i].name + '() { [native code] }']);
   }
   define(FP, 'toString', fnToString);
-
-  const REG = 'h2p-reg';
-  const nativeDispatch = EventTarget.prototype.dispatchEvent;
-  const known = (m) => { // is `m` a WeakMap (of any frame)?
-    try { apply(mapGet, m, [onReg]); return true; } catch (e) { return false; }
-  };
-  function onReg(e) {
-    e.stopImmediatePropagation();
-    const d = e.detail;
-    if (d === null || typeof d !== 'object') return;
-    try {
-      const mine = [fakeSource];
-      for (let i = 0; i < foreign.length; i++) {
-        const m = foreign[i].deref();
-        if (m !== undefined) mine.push(m);
-      }
-      if (known(d.map)) foreign.push(new WeakRef(d.map));
-      d.reply = mine;
-    } catch (err) {
-      // not ours
-    }
-  }
-  registerReg = () => window.addEventListener(REG, onReg, true);
-  registerReg();
-  try {
-    for (let w = window; w.parent !== w;) {
-      w = w.parent;
-      const ev = new CustomEvent(REG, { detail: { map: fakeSource, reply: null } });
-      apply(nativeDispatch, w, [ev]); // throws for a cross-origin ancestor
-      const reply = ev.detail.reply;
-      if (reply !== null) for (let i = 0; i < reply.length; i++) foreign.push(new WeakRef(reply[i]));
-    }
-  } catch (e) {
-    // no (same-origin) ancestor to tell
-  }
 })();

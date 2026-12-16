@@ -34,8 +34,12 @@ such as a cloned node or a body snapshot that Turbo or PJAX puts back, is redraw
 longer the current one, and unwrapped in Off mode. After the extension has stopped (it was reloaded
 or removed), wrappers that arrive are unwrapped too.
 
-The extension also runs in `about:blank` and `srcdoc` frames of pages it runs on (for example,
-the preview frame of an editor), because the page can move or copy annotated nodes into them.
+The extension also runs in `about:blank`, `srcdoc`, `data:`, and `blob:` frames of pages it runs on
+(for example, the preview frame of an editor), because the page can move or copy annotated nodes into
+them. A page that rewrites a document with `document.open()`, `document.write()`, or
+`document.writeln()` (which discard the document's event listeners) is handled too: the extension
+re-registers its listeners and annotates the new content. Wrappers that are already in the page when
+the first pass starts (a restored snapshot, for example) are checked like wrappers that arrive later.
 
 The first pass over a page starts after the window `load` event and an idle callback, so that
 server-side-rendered pages (React, Vue) can hydrate undisturbed. If `load` is held up (a hung
@@ -90,14 +94,16 @@ nothing. The methods (`removeChild` and the others) are always active, because t
 a null test and a few native reads. Once armed, a patched getter costs a couple of native reads more
 than the native one; no hot path relies on a caught exception, and a `Selection.toString()` over a
 wide range that contains no annotated text costs about the same as the native call.
-`document.open()` is wrapped as well, because it erases the window's event listeners, including the
-one that arms the getters; the wrapper puts it back. Patched functions and getters
-look native: they keep the property attributes of the members they replace, and
-`Function.prototype.toString` (also patched) reports `function name() { [native code] }` for them.
-The patches are installed in `about:blank` and `srcdoc` frames too, and a frame and its same-origin
-ancestors share their lists of patched functions, so one frame's `toString` also covers another's
-functions. This is camouflage for naive checks, not a security boundary: a page can still tell by
-timing, by stack traces, or by looking at `h2p-s` elements in the DOM.
+`document.open()`, `document.write()`, and `document.writeln()` are wrapped as well, because they
+erase the window's event listeners, including the one that arms the getters; the wrappers put it
+back. Patched functions and getters look native: they keep the property attributes of the members
+they replace, and `Function.prototype.toString` (also patched) reports
+`function name() { [native code] }` for them. The patches are installed in `about:blank` and
+`srcdoc` frames too. The disguise works per frame: each frame's own `Function.prototype.toString`
+covers that frame's patched functions only, so a page can still detect the patches from another
+frame (for example, with the `toString` of an `about:blank` iframe). This is camouflage for naive
+checks, not a security boundary: a page can also tell by timing, by stack traces, or by looking at
+`h2p-s` elements in the DOM.
 
 `<h2p-s>` and `<h2p-o>` are the extension's own tags. A page that has markup with these tag names
 of its own (or an `h2p-o` that contains a Text node and sits in an `h2p-s`) will be treated as if
